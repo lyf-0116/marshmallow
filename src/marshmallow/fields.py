@@ -777,8 +777,13 @@ class List(Field[list[_InternalT | None]]):
             try:
                 result.append(self.inner.deserialize(each, **kwargs))
             except ValidationError as error:
-                if error.valid_data is not None:
-                    result.append(typing.cast("_InternalT", error.valid_data))
+                # Keep a placeholder at the original index so that error indices
+                # and result indices stay aligned.
+                result.append(
+                    typing.cast("_InternalT", error.valid_data)
+                    if error.valid_data is not None
+                    else None
+                )
                 errors.update({idx: error.messages})
         if errors:
             raise ValidationError(errors, valid_data=result)
@@ -872,8 +877,11 @@ class Tuple(Field[tuple]):
             try:
                 result.append(field.deserialize(each, **kwargs))
             except ValidationError as error:
-                if error.valid_data is not None:
-                    result.append(error.valid_data)
+                # Keep a placeholder at the original index so that error indices
+                # and result indices stay aligned.
+                result.append(
+                    error.valid_data if error.valid_data is not None else None
+                )
                 errors.update({idx: error.messages})
         if errors:
             raise ValidationError(errors, valid_data=result)

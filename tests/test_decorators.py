@@ -286,6 +286,25 @@ class TestValidatesDecorator:
         with pytest.raises(ValidationError):
             S1(many=True).load([{"s": "foo"}])
 
+    def test_validates_failure_removes_attribute_key(self):
+        class S1(Schema):
+            s = fields.String(attribute="string_name", data_key="s-key")
+
+            @validates("s")
+            def validate_string(self, data, **kwargs):
+                raise ValidationError("nope")
+
+        with pytest.raises(ValidationError) as excinfo:
+            S1().load({"s-key": "foo"})
+        # Error is keyed on the data_key ...
+        assert excinfo.value.messages == {"s-key": ["nope"]}
+        # ... while the invalid value is removed via the attribute key
+        assert excinfo.value.valid_data == {}
+
+        with pytest.raises(ValidationError) as excinfo:
+            S1(many=True).load([{"s-key": "foo"}])
+        assert excinfo.value.valid_data == [{}]
+
     def test_validates_decorator(self):
         schema = ValidatesSchema()
 

@@ -98,6 +98,36 @@ def test_load_validation_error_stores_input_data_and_valid_data():
     assert "always_invalid" not in err.valid_data
 
 
+def test_nested_invalid_type_keeps_empty_placeholder_in_valid_data():
+    class Inner(Schema):
+        value = fields.Int(required=True)
+
+    class Outer(Schema):
+        child = fields.Nested(Inner)
+
+    with pytest.raises(ValidationError) as excinfo:
+        Outer().load({"child": "not-a-mapping"})
+    err = excinfo.value
+    # The key is retained with an empty placeholder instead of being dropped
+    assert "child" in err.valid_data
+    assert err.valid_data["child"] == {}
+    assert err.messages == {"child": {"_schema": ["Invalid input type."]}}
+
+
+def test_nested_many_invalid_item_keeps_placeholder_at_index():
+    class Inner(Schema):
+        value = fields.Int()
+
+    class Outer(Schema):
+        items = fields.Nested(Inner, many=True)
+
+    with pytest.raises(ValidationError) as excinfo:
+        Outer().load({"items": [{"value": 1}, "bad", {"value": 3}]})
+    err = excinfo.value
+    assert err.valid_data == {"items": [{"value": 1}, {}, {"value": 3}]}
+    assert 1 in err.messages["items"]
+
+
 def test_load_resets_error_fields():
     class MySchema(Schema):
         email = fields.Email()
