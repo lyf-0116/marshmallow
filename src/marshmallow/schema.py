@@ -688,15 +688,38 @@ class Schema(metaclass=SchemaMeta):
                     key = field_obj.attribute or attr_name
                     set_value(ret_d, key, value)
             if unknown != EXCLUDE:
-                fields = {
+                load_data_keys = {
                     field_obj.data_key if field_obj.data_key is not None else field_name
                     for field_name, field_obj in self.load_fields.items()
                 }
-                for key in set(data) - fields:
-                    value = data[key]
-                    if unknown == INCLUDE:
-                        ret_d[key] = value
-                    elif unknown == RAISE:
+                read_only_fields = {
+                    field_obj.data_key
+                    if field_obj.data_key is not None
+                    else field_name: (field_name, field_obj)
+                    for field_name, field_obj in self.fields.items()
+                    if field_obj.dump_only
+                }
+                extra_keys = set(data) - load_data_keys
+                read_only_keys = extra_keys & read_only_fields.keys()
+                unknown_keys = extra_keys - read_only_keys
+                if unknown == INCLUDE:
+                    # Read-only fields are known, so use the same output key
+                    # mapping as loadable fields when including them.
+                    for key in read_only_keys:
+                        attr_name, field_obj = read_only_fields[key]
+                        out_key = field_obj.attribute or attr_name
+                        if get_value(ret_d, out_key, missing) is missing:
+                            set_value(ret_d, out_key, data[key])
+                    # Unknown fields have no field definition, so keep their
+                    # input key. Don't overwrite values from validated fields.
+                    for key in unknown_keys:
+                        if (
+                            key not in ret_d
+                            and get_value(ret_d, key, missing) is missing
+                        ):
+                            ret_d[key] = data[key]
+                elif unknown == RAISE:
+                    for key in unknown_keys:
                         error_store.store_error(
                             [self.error_messages["unknown"]],
                             key,

@@ -2092,20 +2092,68 @@ class TestSchemaDeserialization:
         assert err.messages["foo"] == ["Not a valid integer."]
         assert err.messages["bar"] == ["Unknown field."]
 
-    def test_dump_only_fields_considered_unknown(self):
+    def test_dump_only_fields_are_not_unknown(self):
         class MySchema(Schema):
             foo = fields.Int(dump_only=True)
 
-        with pytest.raises(ValidationError) as excinfo:
-            MySchema().load({"foo": 42})
-        err = excinfo.value
-        assert "foo" in err.messages
-        assert err.messages["foo"] == ["Unknown field."]
+        assert MySchema().load({"foo": 42}) == {}
+        assert MySchema(unknown=EXCLUDE).load({"foo": 42}) == {}
 
-        # When unknown = INCLUDE, dump-only fields are included as unknown
+        # When unknown = INCLUDE, dump-only fields are included
         # without any validation.
         data = MySchema(unknown=INCLUDE).load({"foo": "LOL"})
         assert data["foo"] == "LOL"
+
+        with pytest.raises(ValidationError) as excinfo:
+            MySchema().load({"foo": 42, "bar": 1})
+        assert excinfo.value.messages == {"bar": ["Unknown field."]}
+
+    def test_dump_only_fields_are_included_using_attribute_mapping(self):
+        class MySchema(Schema):
+            foo = fields.Int(dump_only=True, data_key="Foo", attribute="bar")
+
+        assert MySchema(unknown=INCLUDE).load({"Foo": "invalid"}) == {"bar": "invalid"}
+
+    def test_unknown_include_does_not_overwrite_loaded_values(self):
+        class MySchema(Schema):
+            value = fields.Str(attribute="target")
+
+        assert MySchema(unknown=INCLUDE).load(
+            {"value": "valid", "target": "dirty"}
+        ) == {"target": "valid"}
+
+    def test_nested_dump_only_and_unknown_use_their_own_schema_options(self):
+        class ChildSchema(Schema):
+            id = fields.Int(dump_only=True)
+            name = fields.Str()
+
+            class Meta:
+                unknown = RAISE
+
+        class ParentSchema(Schema):
+            child = fields.Nested(ChildSchema)
+
+            class Meta:
+                unknown = EXCLUDE
+
+        with pytest.raises(ValidationError) as excinfo:
+            ParentSchema().load({"child": {"id": 1, "name": "n", "dirty": 2}})
+        assert excinfo.value.messages == {"child": {"dirty": ["Unknown field."]}}
+
+        assert ParentSchema().load({"child": {"id": 1, "name": "n"}, "dirty": 2}) == {
+            "child": {"name": "n"}
+        }
+
+    def test_dump_only_fields_not_reported_for_each_item_when_many(self):
+        class MySchema(Schema):
+            id = fields.Int(dump_only=True)
+            name = fields.Str()
+
+        with pytest.raises(ValidationError) as excinfo:
+            MySchema(many=True).load(
+                [{"id": 1, "name": "a"}, {"id": 2, "name": "b", "dirty": 3}]
+            )
+        assert excinfo.value.messages == {1: {"dirty": ["Unknown field."]}}
 
     def test_unknown_fields_do_not_unpack_dotted_names(self):
         class MySchema(Schema):

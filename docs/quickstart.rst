@@ -523,9 +523,9 @@ In the context of a web API, the ``dump_only`` and ``load_only`` parameters are 
         # created_at is "read-only"
         created_at = fields.DateTime(dump_only=True)
 
-.. warning::
+.. note::
 
-    When loading, dump-only fields are considered unknown. If the ``unknown`` option is set to ``INCLUDE``, values with keys corresponding to those fields are therefore loaded with no validation.
+    When loading, dump-only fields are ignored. If the ``unknown`` option is set to ``INCLUDE``, values with keys corresponding to those fields are included with no validation, using the field's ``attribute`` (or name) as the output key.
 
 Specifying serialization/deserialization keys
 ---------------------------------------------
