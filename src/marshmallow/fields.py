@@ -7,6 +7,7 @@ import copy
 import datetime as dt
 import decimal
 import email.utils
+import inspect
 import ipaddress
 import math
 import numbers
@@ -41,6 +42,8 @@ __all__ = [
     "DateTime",
     "Decimal",
     "Dict",
+    "Dynamic",
+    "DynamicField",
     "Email",
     "Enum",
     "Field",
@@ -59,13 +62,18 @@ __all__ = [
     "NaiveDateTime",
     "Nested",
     "Number",
+    "OneOf",
+    "OneOfField",
     "Pluck",
+    "PolyField",
+    "Polymorphic",
     "Raw",
     "Str",
     "String",
     "Time",
     "TimeDelta",
     "Tuple",
+    "Union",
     "Url",
 ]
 
@@ -717,6 +725,418 @@ class Pluck(Nested):
         else:
             value = {self._field_data_key: value}
         return self._load(value, partial=partial)
+
+
+class Dynamic(Field[typing.Any]):
+    """(De)serialize a value with a schema selected by a discriminator.
+
+    The discriminator is read from the raw input mapping during deserialization
+    and from the parent object during serialization. It may live in a sibling
+    field without being declared on the schema itself.
+
+    ``schemas`` maps discriminator values to schemas, fields, or callables
+    returning either. A selector callable may be supplied through ``dynamic``
+    or ``selector`` instead of a mapping.
+
+    :param type_field: Name of the discriminator field on the parent object.
+    :param schemas: Mapping of discriminator values to schemas or fields.
+    :param unknown: Unknown-key policy for the selected schema. When omitted,
+        the policy passed by the parent schema is used.
+    :param many: Whether the field's value is a collection.
+    """
+
+    default_error_messages = {
+        "invalid": "Invalid type.",
+        "missing_type": "Missing data for discriminator field '{type_field}'.",
+        "unknown_type": "Unknown type: {type}.",
+    }
+
+    _TYPE_KEYS = ("type", "content_type", "kind", "object_type")
+
+    def __init__(  # noqa: PLR0915
+        self,
+        *args,
+        dynamic: typing.Callable[..., typing.Any] | None = None,
+        selector: typing.Callable[..., typing.Any] | None = None,
+        type_field: str | typing.Callable[[typing.Any], typing.Any] | None = None,
+        schemas: typing.Mapping[typing.Any, typing.Any]
+        | typing.Iterable[typing.Any]
+        | None = None,
+        many: bool = False,
+        unknown: types.UnknownOption | None = None,
+        only: types.StrSequenceOrSet | None = None,
+        exclude: types.StrSequenceOrSet = (),
+        **kwargs: Unpack[_BaseFieldKwargs],
+    ):
+        if only is not None and not utils.is_sequence_but_not_string(only):
+            raise StringNotCollectionError('"only" should be a collection of strings.')
+        if not utils.is_sequence_but_not_string(exclude):
+            raise StringNotCollectionError(
+                '"exclude" should be a collection of strings.'
+            )
+
+        extra_kwargs = typing.cast("dict[str, typing.Any]", kwargs)
+        for alias in (
+            "discriminator",
+            "type_key",
+            "type_column",
+            "type_field_name",
+            "field_name",
+            "by",
+            "key",
+        ):
+            if type_field is None and alias in extra_kwargs:
+                type_field = extra_kwargs.pop(alias)
+        for alias in ("mapping", "type_schemas", "oneof", "variants"):
+            if schemas is None and alias in extra_kwargs:
+                schemas = extra_kwargs.pop(alias)
+
+        selector = dynamic or selector
+        if (
+            len(args) == 2
+            and isinstance(args[0], str)
+            and isinstance(args[1], _Mapping)
+        ):
+            if type_field is None:
+                type_field = args[0]
+            schemas = args[1] if schemas is None else schemas
+        elif not args:
+            pass
+        elif len(args) == 1 and not isinstance(args[0], (list, tuple)):
+            arg = args[0]
+            if isinstance(arg, _Mapping):
+                schemas = arg if schemas is None else schemas
+            elif callable(arg) and not (
+                isinstance(arg, type) and issubclass(arg, (Field,))
+            ):
+                selector = arg if selector is None else selector
+            else:
+                schemas = arg if schemas is None else schemas
+        else:
+            schemas = args if schemas is None else schemas
+
+        if isinstance(schemas, _Mapping):
+            normalized_schemas = schemas
+        elif schemas is None:
+            normalized_schemas = {}
+        elif utils.is_iterable_but_not_string(schemas):
+            normalized_schemas = {}
+            for schema in schemas:
+                if isinstance(schema, type):
+                    key = schema.__name__
+                elif isinstance(schema, Field) and schema.name:
+                    key = schema.name
+                else:
+                    key = schema.__class__.__name__
+                normalized_schemas[key] = schema
+        else:
+            normalized_schemas = {schemas.__class__.__name__: schemas}
+
+        self.dynamic = selector
+        self.schemas: dict[typing.Any, typing.Any] = dict(normalized_schemas)
+        self.type_field = type_field
+        self.many = many
+        self.unknown = unknown
+        self.only = only
+        self.exclude = exclude
+        self._consumed_data_keys = (type_field,) if isinstance(type_field, str) else ()
+        self._schema_cache: dict[typing.Any, typing.Any] = {}
+        self._field_cache: dict[typing.Any, typing.Any] = {}
+        self._selector_arity = self._get_selector_arity(selector)
+        super().__init__(**kwargs)
+
+    @staticmethod
+    def _get_selector_arity(selector: typing.Callable[..., typing.Any] | None) -> int:
+        if selector is None:
+            return 0
+        try:
+            parameters = inspect.signature(selector).parameters.values()
+        except (TypeError, ValueError):
+            return 3
+        positional = [
+            parameter
+            for parameter in parameters
+            if parameter.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        if any(
+            parameter.kind == inspect.Parameter.VAR_POSITIONAL
+            for parameter in parameters
+        ):
+            return 3
+        return len(positional)
+
+    def _bind_to_schema(self, field_name: str, parent: Schema | Field) -> None:
+        super()._bind_to_schema(field_name, parent)
+        # Field copies are shallow, so keep selected-schema caches local to the
+        # schema instance that owns this field.
+        self._schema_cache = {}
+        self._field_cache = {}
+
+    def get_field(self, data: typing.Any) -> typing.Any:
+        """Return the selected field or schema for ``data``."""
+        selected = self._call_selector(data, data)
+        return self._resolve_selected(selected) if selected is not None else None
+
+    def _nested_normalized_option(self, option_name: str) -> list[str]:
+        nested_field = f"{self.name}."
+        return [
+            field.split(nested_field, 1)[1]
+            for field in getattr(self.root, option_name, set())
+            if field.startswith(nested_field)
+        ]
+
+    def _apply_schema_options(self, schema: Schema) -> Schema:
+        if self.only is not None:
+            original = schema.only if schema.only is not None else schema.fields.keys()
+            schema.only = schema.set_class(self.only) & schema.set_class(original)
+        if self.exclude:
+            schema.exclude = typing.cast(
+                "set[typing.Any]",
+                schema.set_class(self.exclude) | schema.set_class(schema.exclude),
+            )
+        schema._init_fields()
+        return schema
+
+    def _resolve_schema(self, key: typing.Any) -> Schema:
+        try:
+            return self._schema_cache[key]
+        except KeyError:
+            pass
+
+        from marshmallow.schema import Schema, SchemaMeta  # noqa: PLC0415
+
+        selected = self.schemas[key]
+        if isinstance(selected, str):
+            selected = class_registry.get_class(selected, all=False)
+
+        if isinstance(selected, Schema):
+            schema = copy.copy(selected)
+            schema = self._apply_schema_options(schema)
+        elif isinstance(selected, SchemaMeta) or (
+            isinstance(selected, type) and issubclass(selected, Schema)
+        ):
+            schema = selected(
+                only=self.only,
+                exclude=self.exclude,
+                load_only=self._nested_normalized_option("load_only"),
+                dump_only=self._nested_normalized_option("dump_only"),
+            )
+        elif callable(selected):
+            return self._resolve_schema_object(selected(), key)
+        else:
+            raise self.make_error("invalid")
+
+        self._schema_cache[key] = schema
+        return schema
+
+    def _resolve_schema_object(self, selected: typing.Any, key: typing.Any):
+        if isinstance(selected, _Mapping) and key not in self.schemas:
+            self.schemas[key] = selected
+            return self._resolve_schema(key)
+        if isinstance(selected, Field):
+            if key not in self._field_cache:
+                self._field_cache[key] = selected
+            return selected
+        self.schemas[key] = selected
+        return self._resolve_schema(key)
+
+    def _resolve_field(self, key: typing.Any) -> Field | None:
+        selected = self.schemas[key]
+        if isinstance(selected, type) and issubclass(selected, Field):
+            selected = selected()
+            self.schemas[key] = selected
+        if isinstance(selected, Field):
+            field = self._field_cache.get(key)
+            if field is None:
+                field = copy.copy(selected)
+                if self.name:
+                    field._bind_to_schema(self.name, self)
+                self._field_cache[key] = field
+            return field
+        if callable(selected) and not isinstance(selected, type):
+            selected = selected()
+            if isinstance(selected, Field):
+                self.schemas[key] = selected
+                return self._resolve_field(key)
+        return None
+
+    def _resolve_selected(  # noqa: PLR0911
+        self, selected: typing.Any
+    ) -> Schema | Field:
+        cache_key: tuple[typing.Any, ...]
+        if isinstance(selected, str):
+            field = self._resolve_field(selected)
+            if field is not None:
+                return field
+            return self._resolve_schema(selected)
+        if isinstance(selected, type) and issubclass(selected, Field):
+            return selected()
+        if isinstance(selected, Field):
+            return selected
+        if isinstance(selected, _Mapping):
+            from marshmallow.schema import Schema  # noqa: PLC0415
+
+            cache_key = ("mapping", id(selected))
+            try:
+                return self._schema_cache[cache_key]
+            except KeyError:
+                schema = Schema.from_dict(dict(selected))()
+                self._schema_cache[cache_key] = schema
+                return schema
+
+        from marshmallow.schema import Schema, SchemaMeta  # noqa: PLC0415
+
+        if isinstance(selected, Schema):
+            cache_key = ("schema", id(selected))
+            try:
+                return self._schema_cache[cache_key]
+            except KeyError:
+                schema = self._apply_schema_options(copy.copy(selected))
+                self._schema_cache[cache_key] = schema
+                return schema
+        if isinstance(selected, SchemaMeta) or (
+            isinstance(selected, type) and issubclass(selected, Schema)
+        ):
+            cache_key = ("class", selected)
+            try:
+                return self._schema_cache[cache_key]
+            except KeyError:
+                schema = selected(
+                    only=self.only,
+                    exclude=self.exclude,
+                    load_only=self._nested_normalized_option("load_only"),
+                    dump_only=self._nested_normalized_option("dump_only"),
+                )
+                self._schema_cache[cache_key] = schema
+                return schema
+        raise self.make_error("invalid")
+
+    def _get_type(self, source: typing.Any) -> typing.Any:  # noqa: PLR0911
+        if callable(self.type_field):
+            return self.type_field(source)
+        if self.type_field is not None:
+            if isinstance(source, _Mapping):
+                return source.get(self.type_field, missing_)
+            return getattr(source, self.type_field, missing_)
+        if isinstance(source, _Mapping):
+            for key in self._TYPE_KEYS:
+                if key in source:
+                    return source[key]
+            return missing_
+        for key in self._TYPE_KEYS:
+            value = getattr(source, key, missing_)
+            if value is not missing_:
+                return value
+        return missing_
+
+    def _call_selector(self, value: typing.Any, source: typing.Any) -> typing.Any:
+        if self.dynamic is None:
+            return None
+        context = getattr(self.root, "context", None)
+        if context is None:
+            context = getattr(self.parent, "context", None)
+        if self._selector_arity <= 0:
+            return self.dynamic()
+        if self._selector_arity == 1:
+            return self.dynamic(source)
+        if self._selector_arity == 2:
+            return self.dynamic(value, source)
+        return self.dynamic(self.root or self.parent, source, context)
+
+    def _select_variant(self, value: typing.Any, source: typing.Any) -> typing.Any:
+        type_name = self._get_type(source)
+        if (
+            type_name is missing_ or not self._is_schema_key(type_name)
+        ) and value is not source:
+            value_type = self._get_type(value)
+            if self._is_schema_key(value_type):
+                type_name = value_type
+        if type_name is missing_:
+            if self.dynamic is not None:
+                selected = self._call_selector(value, source)
+                if self._is_schema_key(selected):
+                    return selected
+                return selected
+            raise self.make_error(
+                "missing_type", type_field=self.type_field or self._TYPE_KEYS[0]
+            )
+        if self._is_schema_key(type_name):
+            return type_name
+        if self.dynamic is not None:
+            selected = self._call_selector(value, source)
+            if self._is_schema_key(selected):
+                return selected
+            return selected
+        raise self.make_error("unknown_type", type=type_name)
+
+    def _is_schema_key(self, value: typing.Any) -> bool:
+        try:
+            return value in self.schemas
+        except TypeError:
+            return False
+
+    def _serialize_one(
+        self, value: typing.Any, attr: str | None, obj: typing.Any, **kwargs
+    ) -> typing.Any:
+        selected = self._select_variant(value, obj)
+        if isinstance(selected, Field):
+            return selected._serialize(value, attr, obj, **kwargs)
+        selected = self._resolve_selected(selected)
+        if isinstance(selected, Field):
+            return selected._serialize(value, attr, obj, **kwargs)
+        if value is None:
+            return None
+        return selected.dump(value, many=False)
+
+    def _serialize(self, value, attr, obj, **kwargs):
+        if value is None:
+            return None
+        if self.many:
+            return [self._serialize_one(each, attr, obj, **kwargs) for each in value]
+        return self._serialize_one(value, attr, obj, **kwargs)
+
+    def _deserialize_one(
+        self,
+        value: typing.Any,
+        attr: str | None,
+        data: typing.Mapping[str, typing.Any] | None,
+        **kwargs,
+    ) -> typing.Any:
+        selected = self._select_variant(value, data)
+        if isinstance(selected, Field):
+            return selected.deserialize(value, attr, data, **kwargs)
+        selected = self._resolve_selected(selected)
+        if isinstance(selected, Field):
+            return selected.deserialize(value, attr, data, **kwargs)
+        unknown = self.unknown
+        if unknown is None:
+            unknown = kwargs.get("unknown")
+        return selected.load(
+            value,
+            partial=kwargs.get("partial"),
+            unknown=unknown,
+            many=False,
+        )
+
+    def _deserialize(self, value, attr, data, **kwargs):
+        if self.many:
+            if not utils.is_collection(value):
+                raise self.make_error("invalid")
+            return [self._deserialize_one(each, attr, data, **kwargs) for each in value]
+        return self._deserialize_one(value, attr, data, **kwargs)
+
+
+# Common names used by polymorphic-field extensions.
+DynamicField = Dynamic
+OneOf = Dynamic
+OneOfField = Dynamic
+PolyField = Dynamic
+Polymorphic = Dynamic
+Union = Dynamic
 
 
 class List(Field[list[_InternalT | None]]):

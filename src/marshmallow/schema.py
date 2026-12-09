@@ -594,7 +594,7 @@ class Schema(metaclass=SchemaMeta):
         serialized = self.dump(obj, many=many)
         return self.opts.render_module.dumps(serialized, *args, **kwargs)
 
-    def _deserialize(
+    def _deserialize(  # noqa: PLR0915
         self,
         data: Mapping[str, typing.Any] | Sequence[Mapping[str, typing.Any]],
         *,
@@ -655,7 +655,7 @@ class Schema(metaclass=SchemaMeta):
                         partial_is_collection and attr_name in partial
                     ):
                         continue
-                d_kwargs = {}
+                d_kwargs: dict[str, typing.Any] = {}
                 # Allow partial loading of nested schemas.
                 if partial_is_collection:
                     prefix = attr_name + "."
@@ -666,6 +666,7 @@ class Schema(metaclass=SchemaMeta):
                     d_kwargs["partial"] = sub_partial
                 elif partial is not None:
                     d_kwargs["partial"] = partial
+                d_kwargs["unknown"] = unknown
 
                 def getter(
                     val, field_obj=field_obj, field_name=field_name, d_kwargs=d_kwargs
@@ -688,11 +689,36 @@ class Schema(metaclass=SchemaMeta):
                     key = field_obj.attribute or attr_name
                     set_value(ret_d, key, value)
             if unknown != EXCLUDE:
-                fields = {
+                declared_data_keys = {
                     field_obj.data_key if field_obj.data_key is not None else field_name
                     for field_name, field_obj in self.load_fields.items()
                 }
-                for key in set(data) - fields:
+                consumed_data_keys: set[typing.Any] = set()
+                for field_obj in self.load_fields.values():
+                    consumed_keys = getattr(field_obj, "_consumed_data_keys", ())
+                    if not consumed_keys:
+                        consumed_keys = tuple(
+                            value
+                            for option in (
+                                "type_field",
+                                "discriminator",
+                                "type_key",
+                                "type_column",
+                            )
+                            if isinstance(
+                                value := getattr(field_obj, option, None), str
+                            )
+                        )
+                    if callable(consumed_keys):
+                        consumed_keys = consumed_keys(data)
+                    if isinstance(consumed_keys, str):
+                        consumed_keys = (consumed_keys,)
+                    consumed_data_keys.update(consumed_keys)
+                if unknown == INCLUDE:
+                    for key in consumed_data_keys - declared_data_keys:
+                        if key in data:
+                            ret_d[key] = data[key]
+                for key in set(data) - declared_data_keys - consumed_data_keys:
                     value = data[key]
                     if unknown == INCLUDE:
                         ret_d[key] = value
@@ -1251,3 +1277,11 @@ class Schema(metaclass=SchemaMeta):
 
 
 BaseSchema = Schema  # for backwards compatibility
+
+
+def __getattr__(name: str):
+    if name == "OneOfSchema":
+        from marshmallow.one_of_schema import OneOfSchema  # noqa: PLC0415
+
+        return OneOfSchema
+    raise AttributeError(name)

@@ -8,6 +8,7 @@ from marshmallow.decorators import (
     validates_schema,
 )
 from marshmallow.exceptions import ValidationError
+from marshmallow.one_of_schema import OneOfSchema
 from marshmallow.schema import Schema, SchemaOpts
 
 from . import fields
@@ -16,6 +17,7 @@ __all__ = [
     "EXCLUDE",
     "INCLUDE",
     "RAISE",
+    "OneOfSchema",
     "Schema",
     "SchemaOpts",
     "ValidationError",
